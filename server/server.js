@@ -16,6 +16,7 @@ const PORT = Number(process.env.PORT || 8765);
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_CHAT_LEN = 100;
 const CHAT_COOLDOWN_MS = 750;
+const BLOCKED_WORDS_RE = /\b(fuck|shit|bitch|asshole|bastard|dick|porn|nigger|faggot|cunt)\b/i;
 
 // 36 verified collision-free walkable positions across HSTU campus
 const WALKABLE_SPOTS = [
@@ -59,7 +60,8 @@ let nextCoinId = 1;
 
 function sanitizeName(raw) {
   const cleaned = String(raw || "").replace(/[^A-Za-z0-9 _-]/g, "").trim().slice(0, 16);
-  return cleaned.length >= 2 ? cleaned : "";
+  if (cleaned.length < 2 || BLOCKED_WORDS_RE.test(cleaned)) return "";
+  return cleaned;
 }
 
 function isValidEnglishChat(raw) {
@@ -70,6 +72,10 @@ function isValidEnglishChat(raw) {
     if (code < 32 || code > 126) return false;
   }
   return true;
+}
+
+function censorChat(text) {
+  return text.replace(BLOCKED_WORDS_RE, (m) => "*".repeat(m.length));
 }
 
 function ensureUniqueName(baseName) {
@@ -358,6 +364,7 @@ server.on("upgrade", (req, socket) => {
         maxHp: BASE_HP,
         kills: 0,
         deaths: 0,
+        killstreak: 0,
         buffs: [],
         lastChatMs: 0,
         lastAttackMs: 0,
@@ -401,8 +408,14 @@ server.on("upgrade", (req, socket) => {
 
     if (msg.type === "move") {
       if (sender.mode === "brawl" && now < sender.deadUntil) return;
-      sender.x = Number(msg.x ?? sender.x);
-      sender.y = Number(msg.y ?? sender.y);
+      const nx = Math.max(0, Math.min(2048, Number(msg.x ?? sender.x)));
+      const ny = Math.max(0, Math.min(2304, Number(msg.y ?? sender.y)));
+      // Prevent gross teleport cheats in Brawl mode (allow up to 420px jitter/lag cushion)
+      if (sender.mode === "brawl" && Math.hypot(nx - sender.x, ny - sender.y) > 420) {
+        return;
+      }
+      sender.x = nx;
+      sender.y = ny;
       sender.facing = String(msg.facing || sender.facing).slice(0, 12);
       sender.anim = String(msg.anim || sender.anim).slice(0, 20);
       pruneBuffs(sender, now);
@@ -431,7 +444,7 @@ server.on("upgrade", (req, socket) => {
         return;
       }
       sender.lastChatMs = now;
-      const text = String(msg.text).trim().slice(0, MAX_CHAT_LEN);
+      const text = censorChat(String(msg.text).trim().slice(0, MAX_CHAT_LEN));
       broadcast(sender.room_key, { type: "chat", id: peerId, name: sender.name, text }, null);
       return;
     }
@@ -553,7 +566,9 @@ server.on("upgrade", (req, socket) => {
 
         if (target.hp <= 0) {
           sender.kills += 1;
+          sender.killstreak += 1;
           target.deaths += 1;
+          target.killstreak = 0;
           target.deadUntil = now + 2500;
           target.buffs = [];
           target.maxHp = BASE_HP;
@@ -568,6 +583,7 @@ server.on("upgrade", (req, socket) => {
               killer_id: sender.id,
               killer_name: sender.name,
               killer_kills: sender.kills,
+              killer_streak: sender.killstreak,
               victim_id: target.id,
               victim_name: target.name,
               victim_deaths: target.deaths,
