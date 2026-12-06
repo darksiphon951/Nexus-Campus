@@ -1,8 +1,9 @@
 /**
  * server/server.js
- * Lightweight, zero-dependency WebSocket relay server for Nexus Campus (HSTU RPG).
- * Uses only built-in Node.js modules (http + crypto) so it runs free on Render,
- * Railway, Fly.io, Oracle Cloud, or locally without extra packages.
+ * Lightweight, zero-dependency WebSocket relay & arena server for Nexus Campus (HSTU RPG).
+ * Supports two isolated online modes per campus:
+ *   1. "roam"  - Peaceful campus roaming + English chat
+ *   2. "brawl" - HSTU Brawl: melee PvP, stackable hovering ability coins, and Top 10 killboard
  *
  * Run locally:  node server/server.js
  * Default port: process.env.PORT || 8765
@@ -16,20 +17,51 @@ const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_CHAT_LEN = 100;
 const CHAT_COOLDOWN_MS = 750;
 
-/** @type {Map<string, { id: string, name: string, campus_id: string, x: number, y: number, facing: string, anim: string, lastChatMs: number, send: (obj: object) => void, close: () => void }>} */
-const peers = new Map();
-let nextSerial = 1001;
+// 36 verified collision-free walkable positions across HSTU campus
+const WALKABLE_SPOTS = [
+  [176, 432], [176, 944], [176, 1328], [304, 432], [304, 944], [304, 1200],
+  [304, 1712], [432, 944], [432, 1200], [432, 1584], [560, 304], [560, 560],
+  [688, 176], [688, 432], [688, 944], [688, 1840], [816, 176], [816, 432],
+  [816, 944], [816, 1712], [944, 1072], [1072, 176], [1072, 1072], [1200, 304],
+  [1200, 688], [1200, 1584], [1200, 1840], [1328, 944], [1328, 1328], [1328, 1968],
+  [1456, 1072], [1456, 1712], [1584, 1072], [1712, 560], [1712, 1968], [1840, 1968],
+];
 
-// Sanitize player display name to printable English characters (2-16 chars)
+// Central-south arena spawn spots so fighters encounter each other quickly
+const BRAWL_SPAWN_SPOTS = [
+  [1184, 1872], [1200, 1840], [1328, 1968], [1328, 1328],
+  [1072, 1072], [816, 1712], [688, 1840], [1456, 1712],
+];
+
+// Ability coin definitions: weight controls rarity (immune appears much less often, lasts 5s)
+const COIN_TYPES = [
+  { type: "speed", weight: 3, durationMs: 10000 },
+  { type: "heal", weight: 3, durationMs: 10000 },
+  { type: "damage", weight: 3, durationMs: 10000 },
+  { type: "rapid", weight: 3, durationMs: 10000 },
+  { type: "lifesteal", weight: 2, durationMs: 10000 },
+  { type: "reach", weight: 2, durationMs: 10000 },
+  { type: "immune", weight: 1, durationMs: 5000 },
+];
+const MAX_ACTIVE_COINS = 18;
+const BASE_HP = 100;
+const BASE_DAMAGE = 20;
+const BASE_REACH = 46;
+const BASE_COOLDOWN_MS = 480;
+
+const peers = new Map();
+const coins = new Map(); // coinId -> { id, type, x, y, durationMs }
+// Session killboard (keeps multiple entries per name across disconnects; resets on server restart)
+const brawlRankings = new Map(); // sessionId -> { id, name, kills }
+
+let nextSerial = 1001;
+let nextCoinId = 1;
+
 function sanitizeName(raw) {
-  const cleaned = String(raw || "")
-    .replace(/[^A-Za-z0-9 _-]/g, "")
-    .trim()
-    .slice(0, 16);
+  const cleaned = String(raw || "").replace(/[^A-Za-z0-9 _-]/g, "").trim().slice(0, 16);
   return cleaned.length >= 2 ? cleaned : "";
 }
 
-// Enforce English-only printable ASCII for chat messages
 function isValidEnglishChat(raw) {
   const text = String(raw || "").trim();
   if (!text || text.length > MAX_CHAT_LEN) return false;
@@ -40,7 +72,6 @@ function isValidEnglishChat(raw) {
   return true;
 }
 
-// Pick a unique name if another student already uses that exact name
 function ensureUniqueName(baseName) {
   const taken = new Set(Array.from(peers.values()).map((p) => p.name.toLowerCase()));
   if (!taken.has(baseName.toLowerCase())) return baseName;
@@ -51,15 +82,85 @@ function ensureUniqueName(baseName) {
   return `${baseName.slice(0, 11)}_${nextSerial}`;
 }
 
-function broadcast(campusId, payload, excludeId = null) {
+function broadcast(roomKey, payload, excludeId = null) {
   for (const [pid, peer] of peers.entries()) {
-    if (pid !== excludeId && peer.campus_id === campusId) {
+    if (pid !== excludeId && peer.room_key === roomKey) {
       peer.send(payload);
     }
   }
 }
 
-// Encode a single WebSocket text/control frame (RFC 6455, server -> client unmasked)
+function pruneBuffs(peer, now = Date.now()) {
+  if (!peer.buffs || peer.buffs.length === 0) return;
+  peer.buffs = peer.buffs.filter((b) => b.expiresAt > now);
+  const maxHp = getMaxHp(peer);
+  peer.maxHp = maxHp;
+  if (peer.hp > maxHp) peer.hp = maxHp;
+}
+
+function countBuff(peer, type) {
+  if (!peer.buffs) return 0;
+  let count = 0;
+  for (const b of peer.buffs) {
+    if (b.type === type) count++;
+  }
+  return count;
+}
+
+function getMaxHp(peer) {
+  return BASE_HP + countBuff(peer, "heal") * 40;
+}
+
+function serializeBuffs(peer, now = Date.now()) {
+  pruneBuffs(peer, now);
+  return peer.buffs.map((b) => ({
+    type: b.type,
+    remaining_ms: Math.max(0, b.expiresAt - now),
+  }));
+}
+
+function getTop10Leaderboard() {
+  return Array.from(brawlRankings.values())
+    .filter((entry) => entry.kills > 0)
+    .sort((a, b) => b.kills - a.kills)
+    .slice(0, 10)
+    .map((entry) => ({ id: entry.id, name: entry.name, kills: entry.kills }));
+}
+
+function pickWeightedCoinDef() {
+  const totalWeight = COIN_TYPES.reduce((s, c) => s + c.weight, 0);
+  let roll = Math.random() * totalWeight;
+  for (const c of COIN_TYPES) {
+    roll -= c.weight;
+    if (roll <= 0) return c;
+  }
+  return COIN_TYPES[0];
+}
+
+function spawnOneCoin() {
+  if (coins.size >= MAX_ACTIVE_COINS) return null;
+  const occupied = new Set(Array.from(coins.values()).map((c) => `${c.x},${c.y}`));
+  const freeSpots = WALKABLE_SPOTS.filter(([x, y]) => !occupied.has(`${x},${y}`));
+  if (freeSpots.length === 0) return null;
+  const [x, y] = freeSpots[Math.floor(Math.random() * freeSpots.length)];
+  const def = pickWeightedCoinDef();
+  const coin = {
+    id: `c_${nextCoinId++}`,
+    type: def.type,
+    x,
+    y,
+    durationMs: def.durationMs,
+  };
+  coins.set(coin.id, coin);
+  return coin;
+}
+
+function ensureInitialCoins() {
+  while (coins.size < MAX_ACTIVE_COINS) {
+    if (!spawnOneCoin()) break;
+  }
+}
+
 function encodeFrame(opcode, dataBuffer) {
   const len = dataBuffer.length;
   let header;
@@ -81,7 +182,10 @@ function encodeFrame(opcode, dataBuffer) {
   return Buffer.concat([header, dataBuffer]);
 }
 
+ensureInitialCoins();
+
 const server = http.createServer((req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.url === "/health") {
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ ok: true, online: peers.size }));
@@ -97,8 +201,9 @@ server.on("upgrade", (req, socket) => {
     socket.destroy();
     return;
   }
+  socket.setNoDelay(true);
 
-  const accept = crypto.createHash("sha1").update(key + WS_GUID).digest("base64");
+  const accept = crypto.createHash("sha1").update(key.trim() + WS_GUID).digest("base64");
   socket.write(
     [
       "HTTP/1.1 101 Switching Protocols",
@@ -124,8 +229,8 @@ server.on("upgrade", (req, socket) => {
     if (peerId && peers.has(peerId)) {
       const leaving = peers.get(peerId);
       peers.delete(peerId);
-      broadcast(leaving.campus_id, { type: "peer_left", id: peerId }, peerId);
-      console.log(`[-] ${leaving.name} (${peerId}) disconnected. Online: ${peers.size}`);
+      broadcast(leaving.room_key, { type: "peer_left", id: peerId }, peerId);
+      console.log(`[-] ${leaving.name} (${peerId}) left ${leaving.room_key}. Online: ${peers.size}`);
     }
   };
 
@@ -164,9 +269,7 @@ server.on("upgrade", (req, socket) => {
       if (masked) {
         const mask = rxBuffer.subarray(offset, offset + 4);
         const data = rxBuffer.subarray(offset + 4, offset + 4 + payloadLen);
-        for (let i = 0; i < payloadLen; i++) {
-          payload[i] = data[i] ^ mask[i % 4];
-        }
+        for (let i = 0; i < payloadLen; i++) payload[i] = data[i] ^ mask[i % 4];
       } else {
         payload = rxBuffer.subarray(offset, offset + payloadLen);
       }
@@ -174,13 +277,11 @@ server.on("upgrade", (req, socket) => {
       rxBuffer = rxBuffer.subarray(offset + maskLen + payloadLen);
 
       if (opcode === 0x8) {
-        // Close frame
         cleanup();
         socket.end(encodeFrame(0x8, Buffer.alloc(0)));
         return;
       }
       if (opcode === 0x9) {
-        // Ping -> Pong
         socket.write(encodeFrame(0xa, payload));
         continue;
       }
@@ -192,13 +293,31 @@ server.on("upgrade", (req, socket) => {
       } catch {
         continue;
       }
-
       handleMessage(msg);
     }
   });
 
+  function serializePeer(p, now = Date.now()) {
+    pruneBuffs(p, now);
+    return {
+      id: p.id,
+      name: p.name,
+      x: p.x,
+      y: p.y,
+      facing: p.facing,
+      anim: p.anim,
+      hp: p.hp,
+      max_hp: p.maxHp,
+      kills: p.kills,
+      deaths: p.deaths,
+      dead: now < p.deadUntil,
+      immune: countBuff(p, "immune") > 0 || now < p.protectedUntil,
+    };
+  }
+
   function handleMessage(msg) {
     if (!msg || typeof msg !== "object") return;
+    const now = Date.now();
 
     if (msg.type === "join" && !peerId) {
       const clean = sanitizeName(msg.name);
@@ -209,35 +328,66 @@ server.on("upgrade", (req, socket) => {
       const uniqueName = ensureUniqueName(clean);
       peerId = `HSTU-${nextSerial++}`;
       const campusId = String(msg.campus_id || "hstu");
+      const mode = msg.mode === "brawl" ? "brawl" : "roam";
+      const roomKey = `${campusId}:${mode}`;
+
+      let startX = Number(msg.x || 1184);
+      let startY = Number(msg.y || 1872);
+      if (mode === "brawl") {
+        const sp = BRAWL_SPAWN_SPOTS[Math.floor(Math.random() * BRAWL_SPAWN_SPOTS.length)];
+        startX = sp[0];
+        startY = sp[1];
+      }
 
       const snapshot = [];
       for (const p of peers.values()) {
-        if (p.campus_id === campusId) {
-          snapshot.push({ id: p.id, name: p.name, x: p.x, y: p.y, facing: p.facing, anim: p.anim });
-        }
+        if (p.room_key === roomKey) snapshot.push(serializePeer(p, now));
       }
 
       const entry = {
         id: peerId,
         name: uniqueName,
         campus_id: campusId,
-        x: Number(msg.x || 1184),
-        y: Number(msg.y || 1872),
+        mode,
+        room_key: roomKey,
+        x: startX,
+        y: startY,
         facing: "down",
         anim: "idle_down",
+        hp: BASE_HP,
+        maxHp: BASE_HP,
+        kills: 0,
+        deaths: 0,
+        buffs: [],
         lastChatMs: 0,
+        lastAttackMs: 0,
+        deadUntil: 0,
+        protectedUntil: mode === "brawl" ? now + 2000 : 0,
         send: sendJson,
         close: () => socket.destroy(),
       };
       peers.set(peerId, entry);
 
-      sendJson({ type: "welcome", id: peerId, name: uniqueName, peers: snapshot });
-      broadcast(
-        campusId,
-        { type: "peer_joined", id: peerId, name: uniqueName, x: entry.x, y: entry.y, facing: entry.facing, anim: entry.anim },
-        peerId
-      );
-      console.log(`[+] ${uniqueName} (${peerId}) joined ${campusId}. Online: ${peers.size}`);
+      const welcomePayload = {
+        type: "welcome",
+        id: peerId,
+        name: uniqueName,
+        mode,
+        x: startX,
+        y: startY,
+        hp: entry.hp,
+        max_hp: entry.maxHp,
+        peers: snapshot,
+      };
+      if (mode === "brawl") {
+        ensureInitialCoins();
+        welcomePayload.coins = Array.from(coins.values());
+        welcomePayload.leaderboard = getTop10Leaderboard();
+      }
+
+      sendJson(welcomePayload);
+      broadcast(roomKey, { type: "peer_joined", ...serializePeer(entry, now) }, peerId);
+      console.log(`[+] ${uniqueName} (${peerId}) joined ${roomKey}. Online: ${peers.size}`);
       return;
     }
 
@@ -246,18 +396,35 @@ server.on("upgrade", (req, socket) => {
 
     if (msg.type === "ping") {
       sendJson({ type: "pong" });
-    } else if (msg.type === "move") {
-      sender.x = Number(msg.x || sender.x);
-      sender.y = Number(msg.y || sender.y);
+      return;
+    }
+
+    if (msg.type === "move") {
+      if (sender.mode === "brawl" && now < sender.deadUntil) return;
+      sender.x = Number(msg.x ?? sender.x);
+      sender.y = Number(msg.y ?? sender.y);
       sender.facing = String(msg.facing || sender.facing).slice(0, 12);
       sender.anim = String(msg.anim || sender.anim).slice(0, 20);
+      pruneBuffs(sender, now);
       broadcast(
-        sender.campus_id,
-        { type: "state", id: peerId, x: sender.x, y: sender.y, facing: sender.facing, anim: sender.anim },
+        sender.room_key,
+        {
+          type: "state",
+          id: peerId,
+          x: sender.x,
+          y: sender.y,
+          facing: sender.facing,
+          anim: sender.anim,
+          hp: sender.hp,
+          max_hp: sender.maxHp,
+          immune: countBuff(sender, "immune") > 0 || now < sender.protectedUntil,
+        },
         peerId
       );
-    } else if (msg.type === "chat") {
-      const now = Date.now();
+      return;
+    }
+
+    if (msg.type === "chat") {
       if (now - sender.lastChatMs < CHAT_COOLDOWN_MS) return;
       if (!isValidEnglishChat(msg.text)) {
         sendJson({ type: "error", message: "Chat allows English text only (max 100 chars)." });
@@ -265,7 +432,175 @@ server.on("upgrade", (req, socket) => {
       }
       sender.lastChatMs = now;
       const text = String(msg.text).trim().slice(0, MAX_CHAT_LEN);
-      broadcast(sender.campus_id, { type: "chat", id: peerId, name: sender.name, text }, null);
+      broadcast(sender.room_key, { type: "chat", id: peerId, name: sender.name, text }, null);
+      return;
+    }
+
+    // --- HSTU Brawl Only Events ---
+    if (sender.mode !== "brawl") return;
+
+    if (msg.type === "pickup_coin") {
+      if (now < sender.deadUntil) return;
+      const coinId = String(msg.coin_id || "");
+      const coin = coins.get(coinId);
+      if (!coin) return;
+
+      const dist = Math.hypot(sender.x - coin.x, sender.y - coin.y);
+      if (dist > 56) return;
+
+      coins.delete(coinId);
+      pruneBuffs(sender, now);
+      sender.buffs.push({ type: coin.type, expiresAt: now + coin.durationMs });
+
+      const newMax = getMaxHp(sender);
+      sender.maxHp = newMax;
+      if (coin.type === "heal") {
+        sender.hp = Math.min(newMax, sender.hp + 40);
+      }
+
+      broadcast(sender.room_key, { type: "coin_removed", coin_id: coinId }, null);
+      broadcast(
+        sender.room_key,
+        {
+          type: "buff_applied",
+          id: peerId,
+          buff_type: coin.type,
+          duration_ms: coin.durationMs,
+          hp: sender.hp,
+          max_hp: sender.maxHp,
+          immune: countBuff(sender, "immune") > 0 || now < sender.protectedUntil,
+          buffs: serializeBuffs(sender, now),
+        },
+        null
+      );
+
+      // Respawn a replacement coin elsewhere after 2.5 seconds
+      setTimeout(() => {
+        const fresh = spawnOneCoin();
+        if (fresh) {
+          broadcast(`${sender.campus_id}:brawl`, { type: "coin_spawned", coin: fresh }, null);
+        }
+      }, 2500);
+      return;
+    }
+
+    if (msg.type === "attack") {
+      if (now < sender.deadUntil) return;
+      pruneBuffs(sender, now);
+
+      const rapidStacks = countBuff(sender, "rapid");
+      const cooldownMs = Math.max(160, Math.round(BASE_COOLDOWN_MS / (1 + 0.55 * rapidStacks)));
+      if (now - sender.lastAttackMs < cooldownMs) return;
+      sender.lastAttackMs = now;
+
+      if (msg.x !== undefined) sender.x = Number(msg.x);
+      if (msg.y !== undefined) sender.y = Number(msg.y);
+      if (msg.facing) sender.facing = String(msg.facing).slice(0, 12);
+
+      const reachPx = BASE_REACH + countBuff(sender, "reach") * 18;
+      const damage = BASE_DAMAGE + countBuff(sender, "damage") * 12;
+      const lifestealRatio = Math.min(1.2, countBuff(sender, "lifesteal") * 0.4);
+
+      broadcast(
+        sender.room_key,
+        { type: "swing", id: peerId, x: sender.x, y: sender.y, facing: sender.facing, reach: reachPx },
+        null
+      );
+
+      // Check close-range enemies within reach (+12px latency cushion)
+      for (const target of peers.values()) {
+        if (target.id === peerId || target.room_key !== sender.room_key) continue;
+        if (now < target.deadUntil) continue;
+        pruneBuffs(target, now);
+
+        const dist = Math.hypot(target.x - sender.x, target.y - sender.y);
+        if (dist > reachPx + 12) continue;
+
+        if (countBuff(target, "immune") > 0 || now < target.protectedUntil) {
+          broadcast(
+            sender.room_key,
+            { type: "attack_blocked", target_id: target.id, attacker_id: peerId },
+            null
+          );
+          continue;
+        }
+
+        target.hp = Math.max(0, target.hp - damage);
+        if (lifestealRatio > 0) {
+          const healAmt = Math.max(1, Math.round(damage * lifestealRatio));
+          sender.hp = Math.min(sender.maxHp, sender.hp + healAmt);
+        }
+
+        const dirX = dist > 0.1 ? (target.x - sender.x) / dist : 0;
+        const dirY = dist > 0.1 ? (target.y - sender.y) / dist : 1;
+
+        broadcast(
+          sender.room_key,
+          {
+            type: "player_hit",
+            attacker_id: peerId,
+            target_id: target.id,
+            damage,
+            target_hp: target.hp,
+            target_max_hp: target.maxHp,
+            attacker_hp: sender.hp,
+            attacker_max_hp: sender.maxHp,
+            knock_x: Math.round(dirX * 14),
+            knock_y: Math.round(dirY * 14),
+          },
+          null
+        );
+
+        if (target.hp <= 0) {
+          sender.kills += 1;
+          target.deaths += 1;
+          target.deadUntil = now + 2500;
+          target.buffs = [];
+          target.maxHp = BASE_HP;
+
+          brawlRankings.set(sender.id, { id: sender.id, name: sender.name, kills: sender.kills });
+          const top10 = getTop10Leaderboard();
+
+          broadcast(
+            sender.room_key,
+            {
+              type: "player_killed",
+              killer_id: sender.id,
+              killer_name: sender.name,
+              killer_kills: sender.kills,
+              victim_id: target.id,
+              victim_name: target.name,
+              victim_deaths: target.deaths,
+              leaderboard: top10,
+            },
+            null
+          );
+
+          const victimRef = target;
+          setTimeout(() => {
+            if (!peers.has(victimRef.id)) return;
+            const sp = BRAWL_SPAWN_SPOTS[Math.floor(Math.random() * BRAWL_SPAWN_SPOTS.length)];
+            victimRef.x = sp[0];
+            victimRef.y = sp[1];
+            victimRef.hp = BASE_HP;
+            victimRef.maxHp = BASE_HP;
+            victimRef.deadUntil = 0;
+            victimRef.protectedUntil = Date.now() + 2000;
+            broadcast(
+              victimRef.room_key,
+              {
+                type: "player_respawn",
+                id: victimRef.id,
+                x: victimRef.x,
+                y: victimRef.y,
+                hp: victimRef.hp,
+                max_hp: victimRef.maxHp,
+              },
+              null
+            );
+          }, 2500);
+        }
+      }
     }
   }
 });
