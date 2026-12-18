@@ -50,7 +50,15 @@ const BASE_DAMAGE = 20;
 const BASE_REACH = 46;
 const BASE_COOLDOWN_MS = 480;
 
-const VALID_DEPTS = new Set(["CSE", "Agri", "BBA", "Vet", "Fish", "Eng", "Sci", "Soc", "Guest"]);
+const VALID_DEPTS = new Set([
+  "PG", "Agri", "BBA", "ACC", "FIN", "MGT", "MKT",
+  "Fish", "FBG", "FM", "FT", "AQ",
+  "Vet", "MICRO", "PATH", "DPS", "ANH", "ASN", "GAB", "MSO", "PHARM",
+  "Eng", "AIE", "FPP", "FET", "FSN", "ARCH", "CE", "ME",
+  "Sci", "CHEM", "PHYS", "MATH", "STAT",
+  "Soc", "ENG", "ECON", "SOC", "DEV",
+  "CSE", "EEE", "ECE", "Guest"
+]);
 const VALID_WEAPONS = new Set(["fist", "bat", "bamboo"]);
 const HOT_ZONES = [
   { name: "TSC Plaza", x: 1392, y: 2048 },
@@ -59,8 +67,14 @@ const HOT_ZONES = [
   { name: "Main Gate", x: 1024, y: 2128 },
 ];
 
+const PM_REQ_TTL_MS = 4 * 60 * 1000;
+const MAX_PM_NOTE_LEN = 20;
+const MAX_PM_INBOX = 20;
+
 const peers = new Map();
 const coins = new Map(); // coinId -> { id, type, x, y, durationMs }
+const pmRequests = new Map(); // reqId -> { id, fromId, fromName, fromDept, toId, note, expiresAt, roomKey }
+const pmPairs = new Set(); // sorted "idA|idB" pairs for accepted 1-to-1 chats
 // Session killboard (keeps multiple entries per name across disconnects; resets on server restart)
 const brawlRankings = new Map(); // sessionId -> { id, name, dept, kills }
 const deptScores = new Map(); // dept -> total kills
@@ -68,6 +82,19 @@ let activeHotZone = null; // { name, x, y, expiresAt }
 
 let nextSerial = 1001;
 let nextCoinId = 1;
+let nextPmReqId = 1;
+
+function pairKey(a, b) {
+  return a < b ? `${a}|${b}` : `${b}|${a}`;
+}
+
+function prunePmRequests(now = Date.now()) {
+  for (const [reqId, req] of pmRequests.entries()) {
+    if (req.expiresAt <= now || !peers.has(req.fromId) || !peers.has(req.toId)) {
+      pmRequests.delete(reqId);
+    }
+  }
+}
 
 function sanitizeName(raw) {
   const cleaned = String(raw || "").replace(/[^A-Za-z0-9 _-]/g, "").trim().slice(0, 16);
@@ -512,6 +539,118 @@ server.on("upgrade", (req, socket) => {
       sender.lastChatMs = now;
       const text = censorChat(String(msg.text).trim().slice(0, MAX_CHAT_LEN));
       broadcast(sender.room_key, { type: "chat", id: peerId, name: sender.name, text }, null);
+      return;
+    }
+
+    if (msg.type === "pm_request") {
+      prunePmRequests(now);
+      const targetId = String(msg.target_id || "");
+      const target = peers.get(targetId);
+      if (!target || target.id === peerId || target.room_key !== sender.room_key) {
+        sendJson({ type: "error", message: "Player is no longer available." });
+        return;
+      }
+      if (pmPairs.has(pairKey(peerId, targetId))) {
+        sendJson({ type: "pm_accepted", peer_id: target.id, peer_name: target.name, peer_dept: target.dept });
+        return;
+      }
+      // Limit: 1 active pending request from sender to target
+      for (const req of pmRequests.values()) {
+        if (req.fromId === peerId && req.toId === targetId) {
+          sendJson({ type: "error", message: "Chat request already pending." });
+          return;
+        }
+      }
+      // Limit: up to 20 pending requests in target's inbox
+      let targetCount = 0;
+      for (const req of pmRequests.values()) {
+        if (req.toId === targetId) targetCount++;
+      }
+      if (targetCount >= MAX_PM_INBOX) {
+        sendJson({ type: "error", message: `${target.name}'s request inbox is full (20 max).` });
+        return;
+      }
+      let note = String(msg.note || "").trim().slice(0, MAX_PM_NOTE_LEN);
+      if (note.length > 0 && !isValidEnglishChat(note)) {
+        sendJson({ type: "error", message: "Request note must be English text (max 20 chars)." });
+        return;
+      }
+      note = note.length > 0 ? censorChat(note) : "Wants to chat!";
+      const reqId = `pmr_${nextPmReqId++}`;
+      const expiresAt = now + PM_REQ_TTL_MS;
+      pmRequests.set(reqId, {
+        id: reqId,
+        fromId: peerId,
+        fromName: sender.name,
+        fromDept: sender.dept,
+        toId: targetId,
+        note,
+        expiresAt,
+        roomKey: sender.room_key,
+      });
+      target.send({
+        type: "pm_request_received",
+        request_id: reqId,
+        from_id: peerId,
+        from_name: sender.name,
+        from_dept: sender.dept,
+        note,
+        ttl_ms: PM_REQ_TTL_MS,
+      });
+      sendJson({ type: "pm_request_sent", request_id: reqId, target_id: targetId, target_name: target.name });
+      return;
+    }
+
+    if (msg.type === "pm_respond") {
+      prunePmRequests(now);
+      const reqId = String(msg.request_id || "");
+      const req = pmRequests.get(reqId);
+      if (!req || req.toId !== peerId) {
+        sendJson({ type: "error", message: "Chat request expired or not found." });
+        return;
+      }
+      pmRequests.delete(reqId);
+      const requester = peers.get(req.fromId);
+      if (Boolean(msg.accept)) {
+        pmPairs.add(pairKey(req.fromId, req.toId));
+        sendJson({ type: "pm_accepted", peer_id: req.fromId, peer_name: req.fromName, peer_dept: req.fromDept });
+        if (requester) {
+          requester.send({ type: "pm_accepted", peer_id: sender.id, peer_name: sender.name, peer_dept: sender.dept });
+        }
+      } else if (requester) {
+        requester.send({ type: "pm_declined", target_id: sender.id, target_name: sender.name });
+      }
+      return;
+    }
+
+    if (msg.type === "pm_chat") {
+      if (now - sender.lastChatMs < CHAT_COOLDOWN_MS) return;
+      const targetId = String(msg.target_id || "");
+      const target = peers.get(targetId);
+      if (!target || target.room_key !== sender.room_key) {
+        sendJson({ type: "error", message: "Player is offline." });
+        return;
+      }
+      if (!pmPairs.has(pairKey(peerId, targetId))) {
+        sendJson({ type: "error", message: "Send a chat request first." });
+        return;
+      }
+      if (!isValidEnglishChat(msg.text)) {
+        sendJson({ type: "error", message: "PM allows English text only (max 100 chars)." });
+        return;
+      }
+      sender.lastChatMs = now;
+      const text = censorChat(String(msg.text).trim().slice(0, MAX_CHAT_LEN));
+      const payload = {
+        type: "pm_message",
+        from_id: sender.id,
+        from_name: sender.name,
+        to_id: target.id,
+        to_name: target.name,
+        text,
+      };
+      sendJson(payload);
+      target.send(payload);
       return;
     }
 
