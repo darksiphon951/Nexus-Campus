@@ -1,0 +1,12 @@
+{
+  "name": "nexus-campus-server",
+  "version": "1.0.0",
+  "description": "Lightweight WebSocket relay server for Nexus Campus (HSTU RPG)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
