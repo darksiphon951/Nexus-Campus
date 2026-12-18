@@ -18,20 +18,20 @@ const MAX_CHAT_LEN = 100;
 const CHAT_COOLDOWN_MS = 750;
 const BLOCKED_WORDS_RE = /\b(fuck|shit|bitch|asshole|bastard|dick|porn|nigger|faggot|cunt)\b/i;
 
-// 36 verified collision-free walkable positions across HSTU campus
+// 32 verified collision-free walkable positions across road-accurate HSTU campus (1920x2560)
 const WALKABLE_SPOTS = [
-  [176, 432], [176, 944], [176, 1328], [304, 432], [304, 944], [304, 1200],
-  [304, 1712], [432, 944], [432, 1200], [432, 1584], [560, 304], [560, 560],
-  [688, 176], [688, 432], [688, 944], [688, 1840], [816, 176], [816, 432],
-  [816, 944], [816, 1712], [944, 1072], [1072, 176], [1072, 1072], [1200, 304],
-  [1200, 688], [1200, 1584], [1200, 1840], [1328, 944], [1328, 1328], [1328, 1968],
-  [1456, 1072], [1456, 1712], [1584, 1072], [1712, 560], [1712, 1968], [1840, 1968],
+  [304, 480], [304, 752], [304, 912], [304, 1456], [304, 1952], [320, 2160],
+  [480, 1760], [480, 2032], [592, 1760], [832, 1760], [1024, 1760], [1024, 2032],
+  [1024, 2128], [1184, 1680], [1248, 1600], [1248, 1792], [1520, 1456], [1520, 1600],
+  [1520, 1792], [1520, 2032], [1536, 2160], [1744, 2064], [1088, 1456], [1088, 1280],
+  [1088, 912], [1456, 912], [1632, 848], [1632, 528], [720, 912], [624, 1280],
+  [480, 560], [160, 1776],
 ];
 
-// Central-south arena spawn spots so fighters encounter each other quickly
+// Central-south arena spawn spots near Main Gate / Academic-1 / TSC / Library
 const BRAWL_SPAWN_SPOTS = [
-  [1184, 1872], [1200, 1840], [1328, 1968], [1328, 1328],
-  [1072, 1072], [816, 1712], [688, 1840], [1456, 1712],
+  [1024, 2128], [1024, 2032], [1024, 1760], [1184, 1680],
+  [1520, 2032], [1248, 1600], [832, 1760], [496, 1760],
 ];
 
 // Ability coin definitions: weight controls rarity (immune appears much less often, lasts 5s)
@@ -53,10 +53,10 @@ const BASE_COOLDOWN_MS = 480;
 const VALID_DEPTS = new Set(["CSE", "Agri", "BBA", "Vet", "Fish", "Eng", "Sci", "Soc", "Guest"]);
 const VALID_WEAPONS = new Set(["fist", "bat", "bamboo"]);
 const HOT_ZONES = [
-  { name: "TSC Plaza", x: 1424, y: 1920 },
-  { name: "Shaheed Minar", x: 1648, y: 1664 },
-  { name: "Central Library", x: 1680, y: 1500 },
-  { name: "North Field", x: 688, y: 432 },
+  { name: "TSC Plaza", x: 1392, y: 2048 },
+  { name: "Shaheed Minar", x: 1408, y: 1920 },
+  { name: "Central Library", x: 1248, y: 1600 },
+  { name: "Main Gate", x: 1024, y: 2128 },
 ];
 
 const peers = new Map();
@@ -474,8 +474,8 @@ server.on("upgrade", (req, socket) => {
 
     if (msg.type === "move") {
       if (sender.mode === "brawl" && now < sender.deadUntil) return;
-      const nx = Math.max(0, Math.min(2048, Number(msg.x ?? sender.x)));
-      const ny = Math.max(0, Math.min(2304, Number(msg.y ?? sender.y)));
+      const nx = Math.max(0, Math.min(1920, Number(msg.x ?? sender.x)));
+      const ny = Math.max(0, Math.min(2560, Number(msg.y ?? sender.y)));
       // Prevent gross teleport cheats in Brawl mode (allow up to 420px jitter/lag cushion)
       if (sender.mode === "brawl" && Math.hypot(nx - sender.x, ny - sender.y) > 420) {
         return;
