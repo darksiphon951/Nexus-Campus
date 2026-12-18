@@ -47,7 +47,7 @@ const COIN_TYPES = [
 const MAX_ACTIVE_COINS = 18;
 const BASE_HP = 100;
 const BASE_DAMAGE = 20;
-const BASE_REACH = 46;
+const BASE_REACH = 34;
 const BASE_COOLDOWN_MS = 480;
 
 const VALID_DEPTS = new Set([
@@ -725,14 +725,27 @@ server.on("upgrade", (req, socket) => {
         null
       );
 
-      // Check close-range enemies within reach (+12px latency cushion)
+      // Facing unit vector for directional melee cone
+      let fx = 0, fy = 1;
+      if (sender.facing === "up") { fx = 0; fy = -1; }
+      else if (sender.facing === "down") { fx = 0; fy = 1; }
+      else if (sender.facing === "left") { fx = -1; fy = 0; }
+      else if (sender.facing === "right") { fx = 1; fy = 0; }
+
+      // Check close-range enemies in front of the attacker (+4px latency cushion)
       for (const target of peers.values()) {
         if (target.id === peerId || target.room_key !== sender.room_key) continue;
         if (now < target.deadUntil) continue;
         pruneBuffs(target, now);
 
-        const dist = Math.hypot(target.x - sender.x, target.y - sender.y);
-        if (dist > reachPx + 12) continue;
+        const dx = target.x - sender.x;
+        const dy = target.y - sender.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > reachPx + 4) continue;
+        if (dist > 10) {
+          const dot = (dx * fx + dy * fy) / dist;
+          if (dot < 0.35) continue;
+        }
 
         if (countBuff(target, "immune") > 0 || now < target.protectedUntil) {
           broadcast(
