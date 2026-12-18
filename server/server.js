@@ -50,10 +50,21 @@ const BASE_DAMAGE = 20;
 const BASE_REACH = 46;
 const BASE_COOLDOWN_MS = 480;
 
+const VALID_DEPTS = new Set(["CSE", "Agri", "BBA", "Vet", "Fish", "Eng", "Sci", "Soc", "Guest"]);
+const VALID_WEAPONS = new Set(["fist", "bat", "bamboo"]);
+const HOT_ZONES = [
+  { name: "TSC Plaza", x: 1424, y: 1920 },
+  { name: "Shaheed Minar", x: 1648, y: 1664 },
+  { name: "Central Library", x: 1680, y: 1500 },
+  { name: "North Field", x: 688, y: 432 },
+];
+
 const peers = new Map();
 const coins = new Map(); // coinId -> { id, type, x, y, durationMs }
 // Session killboard (keeps multiple entries per name across disconnects; resets on server restart)
-const brawlRankings = new Map(); // sessionId -> { id, name, kills }
+const brawlRankings = new Map(); // sessionId -> { id, name, dept, kills }
+const deptScores = new Map(); // dept -> total kills
+let activeHotZone = null; // { name, x, y, expiresAt }
 
 let nextSerial = 1001;
 let nextCoinId = 1;
@@ -130,7 +141,20 @@ function getTop10Leaderboard() {
     .filter((entry) => entry.kills > 0)
     .sort((a, b) => b.kills - a.kills)
     .slice(0, 10)
-    .map((entry) => ({ id: entry.id, name: entry.name, kills: entry.kills }));
+    .map((entry) => ({ id: entry.id, name: entry.name, dept: entry.dept, kills: entry.kills }));
+}
+
+function getTopDepts() {
+  return Array.from(deptScores.entries())
+    .filter(([, kills]) => kills > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5)
+    .map(([dept, kills]) => ({ dept, kills }));
+}
+
+function getLeaderId() {
+  const top = getTop10Leaderboard();
+  return top.length > 0 ? top[0].id : "";
 }
 
 function pickWeightedCoinDef() {
@@ -143,11 +167,17 @@ function pickWeightedCoinDef() {
   return COIN_TYPES[0];
 }
 
-function spawnOneCoin() {
-  if (coins.size >= MAX_ACTIVE_COINS) return null;
+function spawnOneCoin(nearSpot = null) {
+  if (!nearSpot && coins.size >= MAX_ACTIVE_COINS) return null;
   const occupied = new Set(Array.from(coins.values()).map((c) => `${c.x},${c.y}`));
-  const freeSpots = WALKABLE_SPOTS.filter(([x, y]) => !occupied.has(`${x},${y}`));
+  let freeSpots = WALKABLE_SPOTS.filter(([x, y]) => !occupied.has(`${x},${y}`));
   if (freeSpots.length === 0) return null;
+  if (nearSpot) {
+    freeSpots.sort(
+      (a, b) => Math.hypot(a[0] - nearSpot.x, a[1] - nearSpot.y) - Math.hypot(b[0] - nearSpot.x, b[1] - nearSpot.y)
+    );
+    freeSpots = freeSpots.slice(0, 4);
+  }
   const [x, y] = freeSpots[Math.floor(Math.random() * freeSpots.length)];
   const def = pickWeightedCoinDef();
   const coin = {
@@ -160,6 +190,25 @@ function spawnOneCoin() {
   coins.set(coin.id, coin);
   return coin;
 }
+
+// Periodically trigger a 30s Hot Zone coin storm at a famous HSTU landmark
+setInterval(() => {
+  const hasBrawlPeers = Array.from(peers.values()).some((p) => p.mode === "brawl");
+  if (!hasBrawlPeers) return;
+  const hz = HOT_ZONES[Math.floor(Math.random() * HOT_ZONES.length)];
+  activeHotZone = { name: hz.name, x: hz.x, y: hz.y, expiresAt: Date.now() + 30000 };
+  broadcast("hstu:brawl", { type: "hot_zone_started", name: hz.name, x: hz.x, y: hz.y, duration_ms: 30000 });
+  for (let i = 0; i < 4; i++) {
+    const bonusCoin = spawnOneCoin(hz);
+    if (bonusCoin) broadcast("hstu:brawl", { type: "coin_spawned", coin: bonusCoin });
+  }
+  setTimeout(() => {
+    if (activeHotZone && activeHotZone.name === hz.name) {
+      activeHotZone = null;
+      broadcast("hstu:brawl", { type: "hot_zone_ended" });
+    }
+  }, 30000);
+}, 60000);
 
 function ensureInitialCoins() {
   while (coins.size < MAX_ACTIVE_COINS) {
@@ -308,6 +357,9 @@ server.on("upgrade", (req, socket) => {
     return {
       id: p.id,
       name: p.name,
+      dept: p.dept,
+      tint: p.tint,
+      weapon: p.weapon,
       x: p.x,
       y: p.y,
       facing: p.facing,
@@ -336,6 +388,9 @@ server.on("upgrade", (req, socket) => {
       const campusId = String(msg.campus_id || "hstu");
       const mode = msg.mode === "brawl" ? "brawl" : "roam";
       const roomKey = `${campusId}:${mode}`;
+      const dept = VALID_DEPTS.has(String(msg.dept || "")) ? String(msg.dept) : "Guest";
+      const tint = /^#[0-9a-fA-F]{6}$/.test(String(msg.tint || "")) ? String(msg.tint) : "#ffffff";
+      const weapon = VALID_WEAPONS.has(String(msg.weapon || "")) ? String(msg.weapon) : "fist";
 
       let startX = Number(msg.x || 1184);
       let startY = Number(msg.y || 1872);
@@ -353,6 +408,9 @@ server.on("upgrade", (req, socket) => {
       const entry = {
         id: peerId,
         name: uniqueName,
+        dept,
+        tint,
+        weapon,
         campus_id: campusId,
         mode,
         room_key: roomKey,
@@ -379,6 +437,9 @@ server.on("upgrade", (req, socket) => {
         type: "welcome",
         id: peerId,
         name: uniqueName,
+        dept,
+        tint,
+        weapon,
         mode,
         x: startX,
         y: startY,
@@ -390,6 +451,11 @@ server.on("upgrade", (req, socket) => {
         ensureInitialCoins();
         welcomePayload.coins = Array.from(coins.values());
         welcomePayload.leaderboard = getTop10Leaderboard();
+        welcomePayload.top_depts = getTopDepts();
+        welcomePayload.leader_id = getLeaderId();
+        if (activeHotZone && activeHotZone.expiresAt > now) {
+          welcomePayload.hot_zone = { name: activeHotZone.name, x: activeHotZone.x, y: activeHotZone.y, duration_ms: activeHotZone.expiresAt - now };
+        }
       }
 
       sendJson(welcomePayload);
@@ -516,7 +582,7 @@ server.on("upgrade", (req, socket) => {
 
       broadcast(
         sender.room_key,
-        { type: "swing", id: peerId, x: sender.x, y: sender.y, facing: sender.facing, reach: reachPx },
+        { type: "swing", id: peerId, x: sender.x, y: sender.y, facing: sender.facing, reach: reachPx, weapon: sender.weapon },
         null
       );
 
@@ -565,7 +631,9 @@ server.on("upgrade", (req, socket) => {
         );
 
         if (target.hp <= 0) {
-          sender.kills += 1;
+          const wasKing = target.id === getLeaderId() && target.kills > 0;
+          const killGain = wasKing ? 2 : 1;
+          sender.kills += killGain;
           sender.killstreak += 1;
           target.deaths += 1;
           target.killstreak = 0;
@@ -573,7 +641,8 @@ server.on("upgrade", (req, socket) => {
           target.buffs = [];
           target.maxHp = BASE_HP;
 
-          brawlRankings.set(sender.id, { id: sender.id, name: sender.name, kills: sender.kills });
+          brawlRankings.set(sender.id, { id: sender.id, name: sender.name, dept: sender.dept, kills: sender.kills });
+          deptScores.set(sender.dept, (deptScores.get(sender.dept) || 0) + killGain);
           const top10 = getTop10Leaderboard();
 
           broadcast(
@@ -582,12 +651,16 @@ server.on("upgrade", (req, socket) => {
               type: "player_killed",
               killer_id: sender.id,
               killer_name: sender.name,
+              killer_dept: sender.dept,
               killer_kills: sender.kills,
               killer_streak: sender.killstreak,
+              kingslayer: wasKing,
               victim_id: target.id,
               victim_name: target.name,
               victim_deaths: target.deaths,
               leaderboard: top10,
+              top_depts: getTopDepts(),
+              leader_id: getLeaderId(),
             },
             null
           );
