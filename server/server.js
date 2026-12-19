@@ -810,8 +810,17 @@ server.on("upgrade", (req, socket) => {
       const coin = coins.get(coinId);
       if (!coin) return;
 
+      if (msg.x !== undefined && msg.y !== undefined) {
+        const px = Math.max(0, Math.min(1920, Number(msg.x)));
+        const py = Math.max(0, Math.min(2560, Number(msg.y)));
+        if (Math.hypot(px - sender.x, py - sender.y) <= 140) {
+          sender.x = px;
+          sender.y = py;
+        }
+      }
+
       const dist = Math.hypot(sender.x - coin.x, sender.y - coin.y);
-      if (dist > 56) return;
+      if (dist > 64) return;
 
       coins.delete(coinId);
       pruneBuffs(sender, now);
