@@ -70,6 +70,14 @@ const HOT_ZONES = [
 const PM_REQ_TTL_MS = 4 * 60 * 1000;
 const MAX_PM_NOTE_LEN = 20;
 const MAX_PM_INBOX = 20;
+const MAX_VOICE_ROOM_MEMBERS = 20;
+
+const VOICE_ROOMS = new Map([
+  ["tsc_adda", { id: "tsc_adda", name: "TSC Adda", members: new Set() }],
+  ["hall_lounge", { id: "hall_lounge", name: "Hall Lounge", members: new Set() }],
+  ["brawl_squad", { id: "brawl_squad", name: "Brawl Squad", members: new Set() }],
+]);
+const activeVoiceCalls = new Map(); // peerId -> partnerId
 
 const peers = new Map();
 const coins = new Map(); // coinId -> { id, type, x, y, durationMs }
@@ -94,6 +102,50 @@ function prunePmRequests(now = Date.now()) {
       pmRequests.delete(reqId);
     }
   }
+}
+
+function getVoiceRoomsSnapshot() {
+  const list = [];
+  for (const room of VOICE_ROOMS.values()) {
+    list.push({
+      id: room.id,
+      name: room.name,
+      count: room.members.size,
+      max: MAX_VOICE_ROOM_MEMBERS,
+    });
+  }
+  return list;
+}
+
+function broadcastVoiceRooms() {
+  const rooms = getVoiceRoomsSnapshot();
+  for (const p of peers.values()) {
+    p.send({ type: "voice_rooms", rooms });
+  }
+}
+
+function leaveVoiceRoom(peerId) {
+  for (const room of VOICE_ROOMS.values()) {
+    if (room.members.has(peerId)) {
+      room.members.delete(peerId);
+      for (const mid of room.members) {
+        const mp = peers.get(mid);
+        if (mp) mp.send({ type: "voice_peer_left", room_id: room.id, peer_id: peerId });
+      }
+      broadcastVoiceRooms();
+      return true;
+    }
+  }
+  return false;
+}
+
+function endVoiceCall(peerId) {
+  const partnerId = activeVoiceCalls.get(peerId);
+  if (!partnerId) return;
+  activeVoiceCalls.delete(peerId);
+  activeVoiceCalls.delete(partnerId);
+  const partner = peers.get(partnerId);
+  if (partner) partner.send({ type: "voice_call_ended", peer_id: peerId });
 }
 
 function sanitizeName(raw) {
@@ -311,6 +363,8 @@ server.on("upgrade", (req, socket) => {
     if (peerId && peers.has(peerId)) {
       const leaving = peers.get(peerId);
       peers.delete(peerId);
+    leaveVoiceRoom(peerId);
+    endVoiceCall(peerId);
       broadcast(leaving.room_key, { type: "peer_left", id: peerId }, peerId);
       console.log(`[-] ${leaving.name} (${peerId}) left ${leaving.room_key}. Online: ${peers.size}`);
     }
@@ -473,6 +527,7 @@ server.on("upgrade", (req, socket) => {
         hp: entry.hp,
         max_hp: entry.maxHp,
         peers: snapshot,
+        voice_rooms: getVoiceRoomsSnapshot(),
       };
       if (mode === "brawl") {
         ensureInitialCoins();
@@ -651,6 +706,98 @@ server.on("upgrade", (req, socket) => {
       };
       sendJson(payload);
       target.send(payload);
+      return;
+    }
+
+    // --- Voice Chat (Open Rooms max 20 + 1-to-1 Calls + WebRTC Signaling) ---
+    if (msg.type === "voice_join_room") {
+      const roomId = String(msg.room_id || "");
+      const room = VOICE_ROOMS.get(roomId);
+      if (!room) {
+        sendJson({ type: "error", message: "Voice room not found." });
+        return;
+      }
+      if (room.members.size >= MAX_VOICE_ROOM_MEMBERS && !room.members.has(peerId)) {
+        sendJson({ type: "error", message: `${room.name} is full (20/20).` });
+        return;
+      }
+      endVoiceCall(peerId);
+      leaveVoiceRoom(peerId);
+      const existing = Array.from(room.members);
+      room.members.add(peerId);
+      sendJson({ type: "voice_room_joined", room_id: roomId, room_name: room.name, peers: existing });
+      for (const mid of existing) {
+        const mp = peers.get(mid);
+        if (mp) mp.send({ type: "voice_peer_joined", room_id: roomId, peer_id: peerId, name: sender.name });
+      }
+      broadcastVoiceRooms();
+      return;
+    }
+
+    if (msg.type === "voice_leave_room") {
+      leaveVoiceRoom(peerId);
+      sendJson({ type: "voice_room_left" });
+      return;
+    }
+
+    if (msg.type === "voice_call_req") {
+      const targetId = String(msg.target_id || "");
+      const target = peers.get(targetId);
+      if (!target || target.id === peerId) {
+        sendJson({ type: "error", message: "Player is offline." });
+        return;
+      }
+      if (activeVoiceCalls.has(targetId)) {
+        sendJson({ type: "error", message: `${target.name} is already in a call.` });
+        return;
+      }
+      target.send({
+        type: "voice_call_incoming",
+        from_id: peerId,
+        from_name: sender.name,
+        from_dept: sender.dept,
+      });
+      sendJson({ type: "voice_call_ringing", target_id: targetId, target_name: target.name });
+      return;
+    }
+
+    if (msg.type === "voice_call_resp") {
+      const fromId = String(msg.from_id || "");
+      const requester = peers.get(fromId);
+      if (!requester) {
+        sendJson({ type: "error", message: "Caller went offline." });
+        return;
+      }
+      if (Boolean(msg.accept)) {
+        leaveVoiceRoom(peerId);
+        leaveVoiceRoom(fromId);
+        endVoiceCall(peerId);
+        endVoiceCall(fromId);
+        activeVoiceCalls.set(peerId, fromId);
+        activeVoiceCalls.set(fromId, peerId);
+        sendJson({ type: "voice_call_started", peer_id: fromId, peer_name: requester.name, initiator: false });
+        requester.send({ type: "voice_call_started", peer_id: peerId, peer_name: sender.name, initiator: true });
+      } else {
+        requester.send({ type: "voice_call_declined", target_id: peerId, target_name: sender.name });
+      }
+      return;
+    }
+
+    if (msg.type === "voice_call_end") {
+      endVoiceCall(peerId);
+      sendJson({ type: "voice_call_ended", peer_id: peerId });
+      return;
+    }
+
+    if (msg.type === "rtc_signal") {
+      const targetId = String(msg.target_id || "");
+      const target = peers.get(targetId);
+      if (!target) return;
+      target.send({
+        type: "rtc_signal",
+        from_id: peerId,
+        signal: msg.signal || {},
+      });
       return;
     }
 
